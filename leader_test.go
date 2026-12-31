@@ -1,15 +1,23 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/consul/api"
 	"github.com/hashicorp/consul/sdk/testutil/retry"
+	"github.com/hashicorp/go-hclog"
+	"github.com/stretchr/testify/assert"
 )
 
 func (a *Agent) verifyUpdates(t *testing.T, expectedHealthNodes, expectedProbeNodes []string) {
@@ -63,22 +71,24 @@ func (a *Agent) verifyUpdates(t *testing.T, expectedHealthNodes, expectedProbeNo
 
 		// Make sure the check runner is watching all the health checks on the
 		// expected nodes and nothing else.
-		a.checkRunner.RLock()
-		defer a.checkRunner.RUnlock()
 		for _, check := range ourChecks {
-			hash := checkHash(check)
-			if _, ok := a.checkRunner.checks[hash]; !ok {
+			hash := hashCheck(check)
+			if _, ok := a.checkRunner.checks.Load(hash); !ok {
 				r.Fatalf("missing check %v", hash)
 			}
 		}
-		if len(ourChecks) != len(a.checkRunner.checks) {
-			r.Fatalf("checks do not match: %+v, %+v", ourChecks, a.checkRunner.checks)
+		var checksLen int
+		a.checkRunner.checks.Range(
+			func(_, _ any) bool { checksLen++; return true })
+		if len(ourChecks) != checksLen {
+			r.Fatalf("checks do not match: expected %d checks, got %d", len(ourChecks), checksLen)
 		}
 	})
 }
 
 func TestLeader_rebalanceHealthWatches(t *testing.T) {
-	s, err := NewTestServer()
+	t.Parallel()
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +161,8 @@ func TestLeader_rebalanceHealthWatches(t *testing.T) {
 		Address:    "127.0.0.1",
 		Datacenter: "dc1",
 		NodeMeta: map[string]string{
-			"external-node": "true"},
+			"external-node": "true",
+		},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -163,11 +174,8 @@ func TestLeader_rebalanceHealthWatches(t *testing.T) {
 }
 
 func TestLeader_divideCoordinates(t *testing.T) {
-	if os.Getenv("TRAVIS") == "true" {
-		t.Skip("skip this test in Travis as pings aren't supported")
-	}
-
-	s, err := NewTestServer()
+	t.Parallel()
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +282,8 @@ func TestLeader_divideCoordinates(t *testing.T) {
 }
 
 func TestLeader_divideHealthChecks(t *testing.T) {
-	s, err := NewTestServer()
+	t.Parallel()
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,4 +426,150 @@ func TestLeader_nodeLists(t *testing.T) {
 		t.Fatalf("wrong # nodes returned; want 0, got %d (health), %d (ping)",
 			len(health), len(ping))
 	}
+}
+
+const namespacesJSON = `[
+  { "Name": "default", "Description": "Builtin Default Namespace" },
+  { "Name": "foo", "Description": "foo" }
+]`
+
+const healthserviceJSON = `[
+  { "Service": {"ID": "one", "Namespace": "default" } },
+  { "Service": {"ID": "two", "Namespace": "default" } }
+]`
+
+func Test_getServiceInstances(t *testing.T) {
+	partitionQueryParamKey := "partition"
+	// parameterized test
+	cases := []struct {
+		name, partition string
+	}{
+		{"No partition", ""},
+		{"default partition", "default"},
+		{"admin partition", "admin"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					uri := r.RequestURI
+					switch { // ignore anything that doesn't require a return body
+					case strings.Contains(uri, "status/leader"):
+						assert.Equal(t, tc.partition, r.URL.Query().Get(partitionQueryParamKey))
+						fmt.Fprint(w, `"127.0.0.1"`)
+					case strings.Contains(uri, "namespace"):
+						assert.Equal(t, tc.partition, r.URL.Query().Get(partitionQueryParamKey))
+						fmt.Fprint(w, namespacesJSON)
+					case strings.Contains(uri, "health/service"):
+						assert.Equal(t, tc.partition, r.URL.Query().Get(partitionQueryParamKey))
+						fmt.Fprint(w, healthserviceJSON)
+					}
+				}))
+			defer ts.Close()
+
+			var agent *Agent
+			if tc.partition == "" {
+				agent = testAgent(t, func(c *Config) {
+					c.HTTPAddr = ts.URL
+					c.InstanceID = "test-agent"
+				})
+			} else {
+				agent = testAgent(t, func(c *Config) {
+					c.HTTPAddr = ts.URL
+					c.InstanceID = "test-agent"
+					c.Partition = tc.partition
+				})
+			}
+
+			defer agent.Shutdown()
+
+			opts := &api.QueryOptions{}
+			serviceInstances, err := agent.getServiceInstances(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 2 because test data has 2 services in default namespace only
+			if len(serviceInstances) != 2 {
+				t.Fatal("Wrong number of services", len(serviceInstances))
+			}
+			for _, si := range serviceInstances {
+				sv := si.Service
+				switch {
+				case sv.ID == "one" && sv.Namespace == "default":
+				case sv.ID == "two" && sv.Namespace == "default":
+				default:
+					t.Fatalf("Unknown service: %#v\n", si.Service)
+				}
+			}
+		})
+	}
+}
+
+func TestLeader_isLeaderMetric(t *testing.T) {
+	s, err := NewTestServer(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	logger := hclog.New(&hclog.LoggerOptions{
+		Name:            "consul-esm",
+		Level:           hclog.LevelFromString("INFO"),
+		IncludeLocation: true,
+		Output:          os.Stdout,
+	})
+
+	conf, err := DefaultConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf.HTTPAddr = s.HTTPAddr
+	conf.InstanceID = "test-leader-agent"
+	conf.KVPath = "consul-esm/"
+	conf.CoordinateUpdateInterval = 200 * time.Millisecond
+	conf.Telemetry.FilterDefault = true
+
+	agent, err := NewAgent(conf, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Shutdown()
+
+	sink := setupMetricsSink()
+
+	go func() {
+		if err := agent.Run(); err != nil {
+			panic(err)
+		}
+	}()
+	<-agent.ready
+
+	leaderLoopDone := make(chan struct{})
+	go func() {
+		defer close(leaderLoopDone)
+		agent.runLeaderLoop()
+	}()
+
+	// Wait for leadership to be obtained and the metric to be set
+	time.Sleep(3 * time.Second)
+
+	retry.RunWith(&retry.Timer{Timeout: 10 * time.Second, Wait: 500 * time.Millisecond}, t, func(r *retry.R) {
+		intervals := sink.Data()
+		if len(intervals) == 0 {
+			r.Fatal("Expected at least one metrics interval")
+		}
+
+		isLeaderKey := "consul-esm.esm.agent.isLeader"
+		for i, intv := range intervals {
+			if metric, exists := intv.Gauges[isLeaderKey]; exists {
+				r.Logf("Found isLeader metric in interval %d with value %f", i, metric.Value)
+				if metric.Value != 1 {
+					r.Fatalf("isLeader metric value is %f, expected 1", metric.Value)
+				}
+				return
+			}
+		}
+
+		r.Fatalf("did not find the key %q in any of the %d intervals", isLeaderKey, len(intervals))
+	})
 }

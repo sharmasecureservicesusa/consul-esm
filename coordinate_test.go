@@ -1,10 +1,13 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
-	"github.com/hashicorp/go-hclog"
-	"os"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/go-hclog"
 
 	"github.com/hashicorp/consul/api"
 	"github.com/hashicorp/consul/sdk/testutil/retry"
@@ -12,7 +15,7 @@ import (
 
 func TestCoordinate_updateNodeCoordinate(t *testing.T) {
 	t.Parallel()
-	s, err := NewTestServer()
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,10 +43,10 @@ func TestCoordinate_updateNodeCoordinate(t *testing.T) {
 	}
 
 	agent := &Agent{
-		client:            client,
-		config:            conf,
-		logger:            hclog.New(&hclog.LoggerOptions{
-			Name:          "consul-esm",
+		client: client,
+		config: conf,
+		logger: hclog.New(&hclog.LoggerOptions{
+			Name:            "consul-esm",
 			Level:           hclog.LevelFromString("INFO"),
 			IncludeLocation: true,
 			Output:          LOGOUT,
@@ -66,7 +69,7 @@ func TestCoordinate_updateNodeCoordinate(t *testing.T) {
 
 func TestCoordinate_updateNodeCheck(t *testing.T) {
 	t.Parallel()
-	s, err := NewTestServer()
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +97,9 @@ func TestCoordinate_updateNodeCheck(t *testing.T) {
 	}
 
 	agent := &Agent{
-		client:            client,
-		config:            conf,
-		logger:            hclog.New(&hclog.LoggerOptions{
+		client: client,
+		config: conf,
+		logger: hclog.New(&hclog.LoggerOptions{
 			Name:            "consul-esm",
 			Level:           hclog.LevelFromString("INFO"),
 			IncludeLocation: true,
@@ -171,7 +174,7 @@ func TestCoordinate_updateNodeCheck(t *testing.T) {
 
 func TestCoordinate_reapFailedNode(t *testing.T) {
 	t.Parallel()
-	s, err := NewTestServer()
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,9 +202,9 @@ func TestCoordinate_reapFailedNode(t *testing.T) {
 	}
 
 	agent := &Agent{
-		client:            client,
-		config:            conf,
-		logger:            hclog.New(&hclog.LoggerOptions{
+		client: client,
+		config: conf,
+		logger: hclog.New(&hclog.LoggerOptions{
 			Name:            "consul-esm",
 			Level:           hclog.LevelFromString("INFO"),
 			IncludeLocation: true,
@@ -269,12 +272,9 @@ func TestCoordinate_reapFailedNode(t *testing.T) {
 }
 
 func TestCoordinate_parallelPings(t *testing.T) {
-	if os.Getenv("TRAVIS") == "true" {
-		t.Skip("skip this test in Travis as pings aren't supported")
-	}
-
 	t.Parallel()
-	s, err := NewTestServer()
+
+	s, err := NewTestServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,4 +336,29 @@ func TestCoordinate_parallelPings(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCheckNodeTracking(t *testing.T) {
+	// context, agent has previously seen nodes "foo" and "bar"
+	// it is also in mid-ping check on "foo"
+	agent := Agent{
+		inflightPings:     map[string]struct{}{"foo": {}},
+		knownNodeStatuses: map[string]lastKnownStatus{"foo": {}, "bar": {}},
+	}
+	inCh := make(chan []*api.Node)
+	outCh := agent.checkNodeTracking(inCh)
+	// New nodes data, only "bar" registered now ("foo" unregistered)
+	inCh <- []*api.Node{{Node: "bar"}}
+	found := make(map[string]bool, 1)
+	for _, node := range <-outCh {
+		found[node.Node] = true
+	}
+	// foo should be eliminated
+	if found["foo"] {
+		t.Errorf("foo?")
+	}
+	// bar should still be there
+	if !found["bar"] {
+		t.Errorf("bar?")
+	}
 }

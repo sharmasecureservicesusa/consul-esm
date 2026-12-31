@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -8,11 +11,20 @@ import (
 	"time"
 
 	"github.com/hashicorp/consul/api"
+	"github.com/hashicorp/go-metrics"
+	"github.com/hashicorp/go-metrics/prometheus"
 )
 
 type NodeWatchList struct {
 	Nodes  []string
 	Probes []string
+}
+
+var LeaderGauges = []prometheus.GaugeDefinition{
+	{
+		Name: []string{"esm", "agents", "healthy"},
+		Help: "Total number of healthy ESM agents in the cluster",
+	},
 }
 
 func (a *Agent) runLeaderLoop() {
@@ -23,6 +35,7 @@ func (a *Agent) runLeaderLoop() {
 		if lock != nil {
 			lock.Unlock()
 		}
+		metrics.SetGauge([]string{"esm", "agent", "isLeader"}, 0)
 	}()
 
 LEADER_WAIT:
@@ -31,12 +44,27 @@ LEADER_WAIT:
 		return
 	default:
 	}
-
 	// Wait to get the leader lock before running snapshots.
 	a.logger.Info("Trying to obtain leadership...")
 	if lock == nil {
 		var err error
-		lock, err = a.client.LockKey(a.config.KVPath + LeaderKey)
+		if a.isAgentLess() {
+			opts := &api.LockOptions{
+				Key:            a.config.KVPath + LeaderKey,
+				MonitorRetries: sessionMonitorRetries,
+				SessionOpts: &api.SessionEntry{
+					Node:       a.agentlessNodeID(),
+					Name:       "consul-esm leader lock",
+					TTL:        sessionTTL,
+					NodeChecks: []string{a.agentlessCheckID()},
+				},
+			}
+			lock, err = a.client.LockOpts(opts)
+
+		} else {
+			lock, err = a.client.LockKey(a.config.KVPath + LeaderKey)
+		}
+
 		if err != nil {
 			a.logger.Error("Error trying to create leader lock (will retry)", "error", err)
 			time.Sleep(retryTime)
@@ -49,13 +77,12 @@ LEADER_WAIT:
 		if err == api.ErrLockHeld {
 			a.logger.Error("Unable to use leader lock that was held previously and presumed lost, giving up the lock (will retry)", "error", err)
 			lock.Unlock()
-			time.Sleep(retryTime)
-			goto LEADER_WAIT
 		} else {
 			a.logger.Error("Error trying to get leader lock (will retry)", "error", err)
-			time.Sleep(retryTime)
-			goto LEADER_WAIT
 		}
+		lock = nil
+		time.Sleep(retryTime)
+		goto LEADER_WAIT
 	}
 	if leaderCh == nil {
 		// This is how the Lock() call lets us know that it quit because
@@ -64,6 +91,8 @@ LEADER_WAIT:
 	}
 	a.logger.Info("Obtained leadership")
 
+	metrics.SetGauge([]string{"esm", "agent", "isLeader"}, 1)
+
 	// Start a goroutine for computing the node watches.
 	go a.computeWatchedNodes(leaderCh)
 
@@ -71,6 +100,9 @@ LEADER_WAIT:
 		select {
 		case <-leaderCh:
 			a.logger.Warn("Lost leadership")
+			metrics.SetGauge([]string{"esm", "agent", "isLeader"}, 0)
+			lock.Unlock()
+			lock = nil
 			goto LEADER_WAIT
 		case <-a.shutdownCh:
 			return
@@ -104,7 +136,7 @@ func nodeLists(nodes []*api.Node, insts []*api.ServiceEntry,
 }
 
 func (a *Agent) commitOps(ops api.KVTxnOps) bool {
-	success, results, _, err := a.client.KV().Txn(ops, nil)
+	success, results, _, err := a.client.KV().Txn(ops, a.ConsulQueryOption())
 	if err != nil || !success {
 		a.logger.Error("Error writing state to KV store", "results", results, "error", err)
 		// Try again after the wait because we got an error.
@@ -126,6 +158,8 @@ func (a *Agent) computeWatchedNodes(stopCh <-chan struct{}) {
 	externalNodes := <-nodeCh
 	healthyInstances := <-instanceCh
 
+	metrics.SetGauge([]string{"esm", "agents", "healthy"}, float32(len(healthyInstances)))
+
 	var prevHealthNodes map[string][]string
 	var prevPingNodes map[string][]string
 
@@ -139,6 +173,7 @@ WATCH_NODES_WAIT:
 			return
 		case externalNodes = <-nodeCh:
 		case healthyInstances = <-instanceCh:
+			metrics.SetGauge([]string{"esm", "agents", "healthy"}, float32(len(healthyInstances)))
 		case <-retryTimer:
 		}
 
@@ -154,11 +189,15 @@ WATCH_NODES_WAIT:
 		healthNodes, pingNodes := nodeLists(externalNodes, healthyInstances)
 
 		// Write the KV update as a transaction.
+		kvOps := &api.KVTxnOp{
+			Verb: api.KVDeleteTree,
+			Key:  a.kvNodeListPath(),
+		}
+		a.HasPartition(func(partition string) {
+			kvOps.Partition = partition
+		})
 		ops := api.KVTxnOps{
-			&api.KVTxnOp{
-				Verb: api.KVDeleteTree,
-				Key:  a.kvNodeListPath(),
-			},
+			kvOps,
 		}
 		for _, agent := range healthyInstances {
 			bytes, _ := json.Marshal(NodeWatchList{
@@ -170,10 +209,13 @@ WATCH_NODES_WAIT:
 				Key:   a.kvNodeListPath() + agent.Service.ID,
 				Value: bytes,
 			}
+			a.HasPartition(func(partition string) {
+				op.Partition = partition
+			})
 			ops = append(ops, op)
 
 			// Flush any ops if we're nearing a transaction limit
-			if len(ops) >= maximumTransactionSize {
+			if len(ops) >= maxTxnOps {
 				if !a.commitOps(ops) {
 					retryTimer = time.After(retryTime)
 					goto WATCH_NODES_WAIT
@@ -203,6 +245,10 @@ func (a *Agent) watchExternalNodes(nodeCh chan []*api.Node, stopCh <-chan struct
 	opts := &api.QueryOptions{
 		NodeMeta: a.config.NodeMeta,
 	}
+	a.HasPartition(func(partition string) {
+		opts.Partition = partition
+	})
+
 	ctx, cancelFunc := context.WithCancel(context.Background())
 	opts = opts.WithContext(ctx)
 	go func() {
@@ -246,6 +292,9 @@ func (a *Agent) watchServiceInstances(instanceCh chan []*api.ServiceEntry, stopC
 	var opts *api.QueryOptions
 	ctx, cancelFunc := context.WithCancel(context.Background())
 	opts = opts.WithContext(ctx)
+	a.HasPartition(func(partition string) {
+		opts.Partition = partition
+	})
 	go func() {
 		<-stopCh
 		cancelFunc()
@@ -256,22 +305,42 @@ func (a *Agent) watchServiceInstances(instanceCh chan []*api.ServiceEntry, stopC
 		case <-stopCh:
 			return
 		case <-time.After(retryTime / 10):
-			// Sleep here to limit how much load we put on the Consul servers. We can
-			// wait a lot less than the normal retry time here because the ESM service instance
-			// list is relatively small and cheap to query.
+			// Sleep here to limit how much load we put on the Consul servers.
+			// We can wait a lot less than the normal retry time here because
+			// the ESM service instance list is relatively small and cheap to
+			// query.
 		}
 
-		healthyInstances, meta, err := a.client.Health().Service(a.config.Service, a.config.Tag, true, opts)
-		if err != nil {
-			a.logger.Warn("[WARN] Error querying for health check info", "error", err)
-			continue
+		switch healthyInstances, err := a.getServiceInstances(opts); err {
+		case nil:
+			instanceCh <- healthyInstances
+		default:
+			a.logger.Warn("[WARN] Error querying for health check info",
+				"error", err)
+			continue // not needed, but nice to be explicit
 		}
-		sort.Slice(healthyInstances, func(a, b int) bool {
-			return healthyInstances[a].Service.ID < healthyInstances[b].Service.ID
-		})
-
-		opts.WaitIndex = meta.LastIndex
-
-		instanceCh <- healthyInstances
 	}
+}
+
+// getServiceInstances retuns a list of services with a 'passing' (healthy) state.
+// It checks for esm service instances from default namespace.
+func (a *Agent) getServiceInstances(opts *api.QueryOptions) ([]*api.ServiceEntry, error) {
+	var healthyInstances []*api.ServiceEntry
+	var meta *api.QueryMeta
+
+	a.logger.Debug("checking default namespace for healthy ESM services")
+
+	healthyInstances, meta, err := a.client.Health().Service(a.config.Service,
+		a.config.Tag, true, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	opts.WaitIndex = meta.LastIndex
+
+	sort.Slice(healthyInstances, func(a, b int) bool {
+		return healthyInstances[a].Service.ID < healthyInstances[b].Service.ID
+	})
+
+	return healthyInstances, nil
 }

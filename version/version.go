@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package version
 
 import (
@@ -13,7 +16,7 @@ import (
 const consulVersionConstraint = ">= 1.4.1"
 
 var (
-	Name string
+	Name string = "consul-esm"
 
 	// The git commit that was compiled. These will be filled in by the
 	// compiler.
@@ -22,12 +25,12 @@ var (
 
 	// Version is the main version number that is being run at the moment.
 	// Note: our current release process does a pattern match on this variable.
-	Version = "0.5.0"
+	Version = "0.11.2"
 
 	// VersionPrerelease is a pre-release marker for the version. If this is ""
 	// (empty string) then it means that it is a final release. Otherwise, this
 	// is a pre-release such as "dev" (in development), "beta", "rc1", etc.
-	VersionPrerelease = "dev"
+	VersionPrerelease = ""
 
 	consulConstraints version.Constraints
 )
@@ -44,14 +47,10 @@ func init() {
 // GetHumanVersion composes the parts of the version in a way that's suitable
 // for displaying to humans.
 func GetHumanVersion() string {
-	version := fmt.Sprintf("%s v%s",Name, Version)
+	version := fmt.Sprintf("%s v%s", Name, Version)
 
-	release := VersionPrerelease
-	if GitDescribe == "" && release == "" {
-		release = "dev"
-	}
-	if release != "" {
-		version += fmt.Sprintf("-%s", release)
+	if VersionPrerelease != "" {
+		version += fmt.Sprintf("-%s", VersionPrerelease)
 	}
 	if GitCommit != "" {
 		version += fmt.Sprintf(" (%s)", GitCommit)

@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -7,29 +10,31 @@ import (
 	"strings"
 	"time"
 
-	"github.com/armon/go-metrics"
-	"github.com/hashicorp/consul/agent/structs"
+	"github.com/go-ping/ping"
 	"github.com/hashicorp/consul/api"
+	"github.com/hashicorp/go-metrics"
 	multierror "github.com/hashicorp/go-multierror"
 	"github.com/hashicorp/serf/coordinate"
 	"github.com/mitchellh/mapstructure"
-	"github.com/sparrc/go-ping"
 )
 
 const (
 	NodeAliveStatus    = "Node alive or reachable"
 	NodeCriticalStatus = "Node not live or unreachable"
+	// needs to match consul/agent/structs' MetaSegmentKey value
+	MetaSegmentKey = "consul-network-segment"
 )
 
-var (
-	// The maximum time to wait for a ping to complete.
-	MaxRTT = 5 * time.Second
-)
+type nodeChannel <-chan []*api.Node
+
+// The maximum time to wait for a ping to complete.
+var MaxRTT = 5 * time.Second
 
 // updateCoords is a long running goroutine that attempts to ping all external nodes
 // once per CoordinateUpdateInterval and update their statuses in Consul.
-func (a *Agent) updateCoords(nodeCh <-chan []*api.Node) {
+func (a *Agent) updateCoords(nodeCh nodeChannel) {
 	// Wait for the first node ordering
+	nodeCh = a.checkNodeTracking(nodeCh)
 	nodes := <-nodeCh
 	shuffleNodes(nodes)
 
@@ -76,12 +81,13 @@ func (a *Agent) updateCoords(nodeCh <-chan []*api.Node) {
 		node := nodes[index]
 		a.inflightLock.Lock()
 		if _, ok := a.inflightPings[node.Node]; ok {
-			a.logger.Warn("Error pinging node, last request still outstanding", "node", node.Node, "nodeId" , node.ID)
+			a.logger.Warn("Error pinging node, last request still outstanding", "node", node.Node, "nodeId", node.ID)
+			a.inflightLock.Unlock()
 		} else {
 			a.inflightPings[node.Node] = struct{}{}
+			a.inflightLock.Unlock()
 			go a.runNodePing(node)
 		}
-		a.inflightLock.Unlock()
 	}
 }
 
@@ -164,14 +170,18 @@ func (a *Agent) updateHealthyNodeTxn(node *api.Node, kvClient *api.KV, key strin
 	// If a critical node went back to passing, delete the KV entry for it.
 	var ops api.TxnOps
 	if kvPair != nil {
-		ops = append(ops, &api.TxnOp{
-			KV: &api.KVTxnOp{
-				Verb:  api.KVDeleteCAS,
-				Key:   key,
-				Index: kvPair.ModifyIndex,
-			},
+		kvOps := &api.KVTxnOp{
+			Verb:  api.KVDeleteCAS,
+			Key:   key,
+			Index: kvPair.ModifyIndex,
+		}
+		a.HasPartition(func(partition string) {
+			kvOps.Partition = partition
 		})
-		a.logger.Trace("Deleting KV entry",  "key", key)
+		ops = append(ops, &api.TxnOp{
+			KV: kvOps,
+		})
+		a.logger.Trace("Deleting KV entry", "key", key)
 	}
 
 	// Batch the possible KV deletion operation with the external health check update.
@@ -206,12 +216,16 @@ func (a *Agent) updateFailedNodeTxn(node *api.Node, kvClient *api.KV, key string
 	var ops api.TxnOps
 	if kvPair == nil {
 		bytes, _ := time.Now().UTC().GobEncode()
+		kvOps := &api.KVTxnOp{
+			Verb:  api.KVSet,
+			Key:   key,
+			Value: bytes,
+		}
+		a.HasPartition(func(partition string) {
+			kvOps.Partition = partition
+		})
 		ops = append(ops, &api.TxnOp{
-			KV: &api.KVTxnOp{
-				Verb:  api.KVSet,
-				Key:   key,
-				Value: bytes,
-			},
+			KV: kvOps,
 		})
 		a.logger.Trace("Writing KV entry for key", "key", key)
 	} else {
@@ -227,17 +241,21 @@ func (a *Agent) updateFailedNodeTxn(node *api.Node, kvClient *api.KV, key string
 				node.Node, "failureTimeout", a.config.NodeReconnectTimeout.String())
 
 			// Clear the KV entry.
+			kvOps := &api.KVTxnOp{
+				Verb:  api.KVDeleteCAS,
+				Key:   key,
+				Index: kvPair.ModifyIndex,
+			}
+			a.HasPartition(func(partition string) {
+				kvOps.Partition = partition
+			})
 			ops = append(ops, &api.TxnOp{
-				KV: &api.KVTxnOp{
-					Verb:  api.KVDeleteCAS,
-					Key:   key,
-					Index: kvPair.ModifyIndex,
-				},
+				KV: kvOps,
 			})
 
 			// If the node still exists in the catalog, add an atomic delete on the node to
 			// the list of operations to run.
-			existing, _, err := a.client.Catalog().Node(node.Node, nil)
+			existing, _, err := a.client.Catalog().Node(node.Node, a.ConsulQueryOption())
 			if err != nil {
 				return fmt.Errorf("could not fetch existing node %q: %v", node.Node, err)
 			}
@@ -267,16 +285,20 @@ func (a *Agent) updateFailedNodeTxn(node *api.Node, kvClient *api.KV, key string
 func (a *Agent) updateNodeCheck(node *api.Node, ops api.TxnOps, status, output string) error {
 	metrics.IncrCounter([]string{"coord", "txn"}, 1)
 	// Update the external health check status.
+	healthCheck := api.HealthCheck{
+		Node:    node.Node,
+		CheckID: externalCheckName,
+		Name:    "External Node Status",
+		Status:  status,
+		Output:  output,
+	}
+	a.HasPartition(func(partition string) {
+		healthCheck.Partition = partition
+	})
 	ops = append(ops, &api.TxnOp{
 		Check: &api.CheckTxnOp{
-			Verb: api.CheckSet,
-			Check: api.HealthCheck{
-				Node:    node.Node,
-				CheckID: externalCheckName,
-				Name:    "External Node Status",
-				Status:  status,
-				Output:  output,
-			},
+			Verb:  api.CheckSet,
+			Check: healthCheck,
 		},
 	})
 
@@ -329,7 +351,7 @@ func (a *Agent) updateNodeCoordinate(node *api.Node, rtt time.Duration) error {
 	} else {
 		coord = &api.CoordinateEntry{
 			Node:    node.Node,
-			Segment: node.Meta[structs.MetaSegmentKey],
+			Segment: node.Meta[MetaSegmentKey],
 			Coord:   coordinate.NewCoordinate(coordinate.DefaultConfig()),
 		}
 	}
@@ -363,7 +385,7 @@ func (a *Agent) updateNodeCoordinate(node *api.Node, rtt time.Duration) error {
 	// Don't update the coordinate in the catalog if the coordinate already
 	// exists and the change is insignificant
 	if len(coords) > 0 && coord.Coord.DistanceTo(newCoord) <= time.Millisecond {
-		a.logger.Trace("Skipped update for coordinates", "node", node.Node, "distanceFromPreviousCoord",  coord.Coord.DistanceTo(newCoord))
+		a.logger.Trace("Skipped update for coordinates", "node", node.Node, "distanceFromPreviousCoord", coord.Coord.DistanceTo(newCoord))
 		return nil
 	}
 
@@ -416,4 +438,37 @@ func pingNode(addr string, method string) (time.Duration, error) {
 	} else {
 		return 0, pingErr
 	}
+}
+
+// Needed for cases of unregister->reregister, so the newly re-registered
+// node doesn't use the old status (which would stay for timed duration).
+// Also clear an inflightPings flag if present.
+func (a *Agent) checkNodeTracking(inCh nodeChannel) nodeChannel {
+	outCh := make(chan []*api.Node)
+	go func() {
+		oldNodes := []*api.Node{}
+		for nodes := range inCh {
+			inUse := make(map[string]bool, len(oldNodes))
+			for _, node := range oldNodes {
+				inUse[node.Node] = true
+			}
+			a.knownNodeStatusesLock.Lock()
+			for node := range a.knownNodeStatuses {
+				if !inUse[node] {
+					delete(a.knownNodeStatuses, node)
+				}
+			}
+			a.knownNodeStatusesLock.Unlock()
+			a.inflightLock.Lock()
+			for node := range a.inflightPings {
+				if !inUse[node] {
+					delete(a.inflightPings, node)
+				}
+			}
+			a.inflightLock.Unlock()
+			oldNodes = nodes
+			outCh <- nodes
+		}
+	}()
+	return outCh
 }

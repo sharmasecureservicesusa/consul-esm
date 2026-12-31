@@ -1,13 +1,17 @@
-[![CircleCI](https://circleci.com/gh/hashicorp/consul-esm/tree/master.svg?style=svg)](https://circleci.com/gh/hashicorp/consul-esm/tree/master)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hashicorp/consul-esm.svg)](https://pkg.go.dev/github.com/hashicorp/consul-esm)
+[![build](https://github.com/hashicorp/consul-esm/actions/workflows/build.yml/badge.svg)](https://github.com/hashicorp/consul-esm/actions/workflows/build.yml)
+[![ci](https://github.com/hashicorp/consul-esm/actions/workflows/ci.yml/badge.svg)](https://github.com/hashicorp/consul-esm/actions/workflows/ci.yml)
+[![Coverage](https://raw.githubusercontent.com/hashicorp/consul-esm/badges/coverage.svg)](https://github.com/hashicorp/consul-esm/actions/workflows/ci.yml)
 
 Consul ESM (External Service Monitor)
 ================
 
-This project provides a daemon to run alongside Consul in order to run health checks
-for external nodes and update the status of those health checks in the catalog. It can also
-manage updating the coordinates of these external nodes, if enabled. See Consul's
-[External Services](https://www.consul.io/docs/guides/external.html) guide for some more information
-about external nodes.
+This project provides a daemon to run alongside Consul in order to run health
+checks for external nodes and update the status of those health checks in the
+catalog. It can also manage updating the coordinates of these external nodes,
+if enabled. See Consul's [External
+Services](https://learn.hashicorp.com/tutorials/consul/service-registration-external-services)
+guide for some more information about external nodes.
 
 ## Community Support
 
@@ -15,7 +19,7 @@ If you have questions about how consul-esm works, its capabilities or
 anything other than a bug or feature request (use github's issue tracker for
 those), please see our community support resources.
 
-Community portal: https://discuss.hashicorp.com/c/consul
+Community portal: https://discuss.hashicorp.com/tags/c/consul/29/consul-esm
 
 Other resources: https://www.consul.io/community.html
 
@@ -101,6 +105,18 @@ node.json:
       "Timeout": "1s",
       "DeregisterCriticalServiceAfter": "30s"
      }
+  },{
+    "Node": "foo",
+    "CheckID": "service:web3",
+    "Name": "Web gRPC check",
+    "Notes": "",
+    "Status": "passing",
+    "ServiceID": "web1",
+    "Definition": {
+      "GRPC": "localhost:8000/myservice",
+      "Interval": "10s",
+      "Timeout": "5s"
+    }
   }]
 }
 ```
@@ -199,10 +215,23 @@ node_probe_interval = "10s"
 // Controls whether or not to disable calculating and updating node coordinates
 // when doing the node probe. Defaults to false i.e. coordinate updates
 // are enabled.
-disable_coordinate_updates
+disable_coordinate_updates = false
 
-// The address of the local Consul agent. Can also be provided through the
-// CONSUL_HTTP_ADDR environment variable.
+// Enable or disable agentless mode.
+// When set to true, ESM will operate without a Consul Client Agent dependency.
+// Can also be provided through the CONSUL_ENABLEAGENTLESS environment variable.
+enable_agentless = true/false
+
+// Controls how long ESM buffers agentless health check updates before flushing
+// them to Consul in a transaction. This only applies when enable_agentless is
+// true. Use a Go duration such as "100ms", "500ms", or "2s". If unset, ESM
+// uses the default of "500ms". Set this to "0s" to disable buffering.
+batch_flush_interval = "500ms"
+
+// The address of the local Consul agent.
+// or
+// The address of the Consul server to use if `enable_agentless` is set to true.
+// Can also be provided through the CONSUL_HTTP_ADDR environment variable.
 http_addr = "localhost:8500"
 
 // The ACL token to use when communicating with the local Consul agent. Can
@@ -211,6 +240,10 @@ token = ""
 
 // The Consul datacenter to use.
 datacenter = "dc1"
+
+// The target Admin Partition to use.
+// Can also be provided through the CONSUL_PARTITION environment variable.
+partition = ""
 
 // The CA file to use for talking to Consul over TLS. Can also be provided
 // though the CONSUL_CACERT environment variable.
@@ -275,7 +308,7 @@ telemetry {
  	filter_default = false
  	prefix_filter = []
  	metrics_prefix = ""
- 	prometheus_retention_time = ""
+ 	prometheus_retention_time = "0"
  	statsd_address = ""
  	statsite_address = ""
 }
@@ -292,6 +325,45 @@ critical_threshold = 0
 ```
 
 [HCL]: https://github.com/hashicorp/hcl "HashiCorp Configuration Language (HCL)"
+
+### Batch Flushing for Agentless Check Updates
+
+When `enable_agentless = true`, Consul ESM buffers health check status updates for a
+short period and flushes them to Consul using transactions instead of sending one HTTP
+request per change. This reduces API round-trips and improves throughput when many
+external checks are updating at the same time.
+
+The buffering window is controlled by `batch_flush_interval`.
+
+```hcl
+enable_agentless = true
+http_addr = "consul.service.consul:8500"
+batch_flush_interval = "500ms"
+```
+
+Valid values:
+
+- Any positive [Go duration](https://pkg.go.dev/time#ParseDuration) string such as `50ms`, `250ms`, `1s`, or `2m`
+- If the value is omitted, ESM uses the default `500ms`
+- If the value is `0` or `0s`, ESM disables buffering and sends updates immediately
+- Negative values are not useful; if provided, ESM falls back to the default `500ms`
+
+How it behaves:
+
+- This setting only affects agentless mode; agent-based operation continues to update checks immediately
+- Setting `batch_flush_interval = "0s"` makes agentless mode also update checks immediately
+- Updates for the same check are deduplicated while they are buffered, so only the latest pending state is flushed
+- Buffered updates are flushed when the timer expires or sooner if the transaction reaches Consul's transaction batch limit of 64 operations
+
+Tuning guidance:
+
+- Lower values reduce the time a status update waits before it is written to Consul, but increase HTTP traffic and reduce batching efficiency
+- Higher values improve batching efficiency and can reduce load on Consul servers during bursts, but they add more delay before remote state is written
+- Start with the default `500ms` unless you have measured pressure in one direction or the other
+- Use a lower value if you need faster propagation of status changes and your Consul servers are not under write pressure
+- Use a higher value if you have large numbers of external checks, frequent status churn, or want to reduce transaction volume at the cost of slightly slower visibility
+
+In practice, values in the low hundreds of milliseconds are a good starting point for most deployments. Very small values can make batching ineffective, while very large values can make health status changes appear sluggish.
 
 ### Threshold for Updating Check Status
 
@@ -322,7 +394,7 @@ the check status will update to 'critical' and the counter will reset.
 Note: this implementation diverges from [Consul's anti-flapping thresholds][Consul Anti-Flapping], which
 counts total consecutive checks.
 
-[Consul Anti-Flapping]: https://www.consul.io/docs/agent/checks#success-failures-before-passing-critical "Consul Agent Success/Failures before passing/critical"
+[Consul Anti-Flapping]: https://www.consul.io/docs/agent/checks#success-failures-before-passing-warning-critical "Consul Agent Success/Failures before passing/warning/critical"
 
 ### Consul ACL Policies
 
@@ -332,8 +404,6 @@ down the privileges required for ESM the following [ACL policy rules][rules]
 can be used:
 
 ```hcl
-operator = "read"
-
 agent_prefix "" {
   policy = "read"
 }
@@ -373,8 +443,6 @@ consul-esm is registered with
  parameter
 
 ```hcl
-operator = "read"
-
 agent "<consul-agent-node-name>" {
   policy = "read"
 }
@@ -402,13 +470,58 @@ session "<consul-agent-node-name>" {
 
 For context on usage of each ACL:
 
-- `operator:read` - for feature to check consul and esm version compatibility
 - `agent:read` - for features to check version compatibility and calculating network coordinates
 - `key:write` - to store assigned checks
 - `node:write` - to update the status of each node that esm monitors
 - `node:read` - to retrieve nodes that need to be monitored
 - `service:write` - to register esm service
 - `session:write` - to acquire esm cluster leader lock
+
+### Consul Namespaces (Enterprise Feature)
+
+ESM supports [Consul Enterprise Namespaces
+](https://www.consul.io/docs/enterprise/namespaces). When run with enterprise
+Consul servers it will scan all accessible Namespaces for external nodes and
+health checks to monitor. What is meant by "all accessible" is all Namespaces
+accessible via [Namespace ACL rules](
+https://www.consul.io/docs/security/acl/acl-rules) that provide `read` level
+access to the Namespace. The simplest case of wanting to access all Namespaces
+would add the below rule to the ESM ACL policy in the previous section...
+
+```hcl
+namespace_prefix "" {
+  acl = "read"
+}
+```
+
+If an ESM instance needs to monitor only a subset of existing Namespaces, the
+policy will need to grant access to each Namespace explicitly. For example lets
+say we have 3 Namespaces, "foo", "bar" and "zed" and you want this ESM to only
+monitor "foo" and "bar". Your policy would need to have these listed (or a
+common prefix would work)...
+
+```hcl
+namespace "foo" {
+  acl = "read"
+}
+namespace "bar" {
+  acl = "read"
+}
+```
+
+#### Namespaces + `consul_kv_path` config setting:
+
+* If you have multiple ESMs for HA (secondary, backup ESMs) have the **same**
+  value set to `consul_kv_path`. (in practice these configs are identical)
+
+* If you have multiple ESMs for separate Namespaces each must use a
+  **different** setting for `consul_kv_path`.
+
+ESM uses the `consul_kv_path` to determine where to keep its meta data. This
+meta data will be different for each ESM monitoring different Namespaces.
+
+Note you can have both, those in HA clusters would have the same value and each
+separate HA cluster would use different values.
 
 ## Contributing
 
@@ -463,5 +576,24 @@ Or to run a specific test in the suite:
 ```shell
 go test ./... -run SomeTestFunction_name
 ```
+
+### Security scans
+
+Maintainers can manually run the [Scan Binaries and Containers workflow](.github/workflows/scan-binaries-containers.yml)
+from the GitHub Actions tab for a selected branch. It calls the build workflow,
+then scans the repository source, release binaries, and production Docker images.
+Results are uploaded as SARIF artifacts and to GitHub code scanning.
+
+Scans only run in `hashicorp/consul-esm` and require the
+`PRODSEC_SCANNER_READ_ONLY` repository secret to read the private
+`hashicorp/security-scanner` repository. All scan settings and suppressions come
+from [the release scan configuration](.release/security-scan.hcl). Container jobs
+use a temporary copy with local Docker image scanning enabled.
+
+Unsuppressed findings fail the scan jobs and mark the workflow as failed.
+The **List CVEs** step runs even after a failed scan and reports each CVE,
+vulnerable package, current version, and recommended fixed version in the job
+log and summary. Missing or ambiguous version information is shown as
+`Not reported`, rather than guessing a fix.
 
 [releases]: https://releases.hashicorp.com/consul-esm "Consul ESM Releases"

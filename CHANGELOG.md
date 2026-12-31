@@ -1,7 +1,134 @@
-## Upcoming
+## v0.11.2 (Oct 30, 2026)
+
+SECURITY FIXES:
+
+* Upgrade `hashicorp/consul` to v2.1.0-dev (a221db5d588a) [[GH-408](https://github.com/hashicorp/consul-esm/pull/408)]
+
+* Upgrade `golang.org/x/net` to v0.62.0 and the Submodules `github.com/hashicorp/consul/api` to v1.35.0, `github.com/hashicorp/consul/sdk`to v0.19.0, `github.com/hashicorp/consul/envoyextensions` v0.11.1, `github.com/hashicorp/consul/proto-public`to v0.9.0 to address security vulnerabilities. [[GH-407](https://github.com/hashicorp/consul-esm/pull/407)]
+
+* Upgrade `hashicorp/consul` to v2.0.4 (a3eb721c21d4) and GO to 1.26.10 to address security vulnerabilities. [[GH-405](https://github.com/hashicorp/consul-esm/pull/405)]
+
+* Bump google.golang.org/grpc from 1.83.2 to 1.84.0 to address security vulnerabilities. [[GH-401](https://github.com/hashicorp/consul-esm/pull/401)]
+
+* Bump `github.com/prometheus/client_golang` to 1.25.0 and `github.com/stretchr/testify` v1.12.1 to address security vulnerabilities. [[GH-400](https://github.com/hashicorp/consul-esm/pull/400)]
+
+* Update docker file to fetch latest zlib package to address upstream security vulnerabilities.[[GH-398](https://github.com/hashicorp/consul-esm/pull/398)]
+
+
+## v0.11.1 (Oct 13, 2026)
+
+SECURITY FIXES:
+* Upgrade go version to 1.26.9, `golang.org/x/net` to v0.61.0, `golang.org/x/crypto` to v0.58.0, `golang.org/x/sys` to v0.49.0, `golang.org/x/tools` to v0.51.0, `golang.org/x/text` to v0.43.0 to address upstream security vulnerabilities. [[GH-397](https://github.com/hashicorp/consul-esm/pull/397)]
+
+* Upgrade , `google.golang.org/protobuf` to v1.36.12 to address security vulnerabilities.[[GH-395](https://github.com/hashicorp/consul-esm/pull/395)]
+
+* Upgrade `google.golang.org/grpc` to v1.83.2 to address upstream security vulnerabilities.[[GH-394](https://github.com/hashicorp/consul-esm/pull/394)]
+
+
+## v0.11.0 (Jul 09, 2026)
+
+SECURITY FIXES:
+* Upgrade to Go 1.26.4 to pick up the latest standard library security fixes [[GH-378](https://github.com/hashicorp/consul-esm/pull/378)]
+* Bump google.golang.org/grpc from 1.75.0 to 1.79.3 to address gRPC server authorization bypass vulnerability [[GH-366](https://github.com/hashicorp/consul-esm/pull/366)]
+
+IMPROVEMENTS:
+* Allow disabling agentless check update batching and document the batch_flush_interval config option [[GH-373](https://github.com/hashicorp/consul-esm/pull/373)]
+* Add gRPC health check support to ESM alongside existing HTTP and TCP checks [[GH-319](https://github.com/hashicorp/consul-esm/pull/319)]
+* Add Go test coverage reporting with CI integration and coverage badge [[GH-377](https://github.com/hashicorp/consul-esm/pull/377)]
+* Update serf and consul/api dependencies to latest versions [[GH-386](https://github.com/hashicorp/consul-esm/pull/386)]
+* Make fetching nodes faster when getting health checks by using regex-filtered, stale-read queries to the Consul server [[GH-365](https://github.com/hashicorp/consul-esm/pull/365)]
+
+BUG FIXES:
+* Fix stale_read_nodes not being decoded or merged from config by adding missing HumanConfig and MergeConfig bindings [[GH-380](https://github.com/hashicorp/consul-esm/pull/380)]
+
+
+## v0.10.0 (Mar 16, 2026)
+
+IMPROVEMENTS:
+* Speed up health check discovery across namespaces by using a single wildcard-namespace query where supported, reducing detection time for new services at scale [[GH-354](https://github.com/hashicorp/consul-esm/pull/354)]
+* Batch agentless health check updates into Consul transactions to reduce API round-trips and improve update throughput at scale [[GH-348](https://github.com/hashicorp/consul-esm/pull/348)]
+* Improve ESM resiliency, logging, and internal cleanup behavior [[GH-355](https://github.com/hashicorp/consul-esm/pull/355)]
+
+BUG FIXES:
+* Reduce delays when rebalancing health check monitoring to newly added ESM instances after scaling out [[GH-346](https://github.com/hashicorp/consul-esm/pull/346)]
+* Fix a race condition that could lead to goroutine leaks at scale [[GH-349](https://github.com/hashicorp/consul-esm/pull/349)]
+* Improve agentless session lock reliability [[GH-352](https://github.com/hashicorp/consul-esm/pull/352)]
+
+SECURITY FIXES:
+* Upgrade Consul Go module dependencies to address CVE-2025-11374 and CVE-2025-11375 [[GH-345](https://github.com/hashicorp/consul-esm/pull/345)], [[GH-347](https://github.com/hashicorp/consul-esm/pull/347)]
+
+## v0.9.1 (Sep 19, 2025)
+
+IMPROVEMENTS:
+Enhance ESM telemetry to include functional activity metrics [[GH-327](https://github.com/hashicorp/consul-esm/pull/327)]
+
+## v0.9.0 (May 9, 2025)
+
+IMPROVEMENTS:
+Enhance service deregistration logic for agentless mode [[GH-311](https://github.com/hashicorp/consul-esm/pull/311)]
+
+## v0.8.0 (Sep 24, 2024)
+
+IMPROVEMENTS:
+* Add support for Admin-Partitions [[GH-259](https://github.com/hashicorp/consul-esm/pull/281)]
+
+SECURITY FIXES:
+* Upgrade go module `go-retryablehttp` to address [CVE-2024-6104](https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-6104)
+* Upgrade go module `grpc` to address [GO-2024-2978](https://pkg.go.dev/vuln/GO-2024-2978) 
+
+## v0.7.2 (May 22, 2024)
+
+BUG FIXES:
+* fix updates for checks in namespaces [[GH-259](https://github.com/hashicorp/consul-esm/pull/259)]
+
+## v0.7.1 (Jan 09, 2023)
+
+BUG FIXES:
+* fix goroutine/memory leak [[GH-196](https://github.com/hashicorp/consul-esm/pull/196), [GH-194](https://github.com/hashicorp/consul-esm/issues/194)]
+
+## v0.7.0 (Dec 09, 2022)
+
+IMPROVEMENTS:
+* Enable ESM single instance to monitor all namespaces [[GH-191](https://github.com/hashicorp/consul-esm/pull/191), [GH-143](https://github.com/hashicorp/consul-esm/issues/143)]
+* Add support for pprof endpoints [[GH-189](https://github.com/hashicorp/consul-esm/pull/189)]
+
+BUG FIXES:
+* Fix deadlock on checkrunner [[GH-193](https://github.com/hashicorp/consul-esm/pull/193), [GH-192](https://github.com/hashicorp/consul-esm/issues/192)]
+* Fix USER setting in docker config [[GH-176](https://github.com/hashicorp/consul-esm/pull/176)]
+
+## v0.6.2 (Oct 12, 2022)
+
+BUG FIXES:
+
+* Fix issue with spurious HTTP checks [[GH-171](https://github.com/hashicorp/consul-esm/pull/171), [GH-158](https://github.com/hashicorp/consul-esm/issues/158)]
+* Fix deadlock in check updates [[GH-170](https://github.com/hashicorp/consul-esm/pull/170), [GH-159](https://github.com/hashicorp/consul-esm/issues/159)]
+* Discard startup text when using JSON logging [[GH-169](https://github.com/hashicorp/consul-esm/pull/169), [GH-161](https://github.com/hashicorp/consul-esm/issues/161)]
+* Fix regression with log_json setting [[GH-168](https://github.com/hashicorp/consul-esm/pull/168)]
+
+## v0.6.1 (June 2, 2021)
 
 IMPROVEMENTS:
 
+  * Add support for TLSServerName for HTTP health checks [[GH-116](https://github.com/hashicorp/consul-esm/pull/116)]
+  * Add external-source Metadata when registering consul-esm as a service [[GH-95](https://github.com/hashicorp/consul-esm/pull/95)]
+
+BUG FIXES:
+
+  * Handle case of same service ID on different nodes [[GH-135](https://github.com/hashicorp/consul-esm/pull/135)]
+  * Dependency Updates [GH-134](https://github.com/hashicorp/consul-esm/pull/134)], [GH-132](https://github.com/hashicorp/consul-esm/issues/132)]
+    * Update go-ping dependency to fix deadlock[[GH-129](https://github.com/hashicorp/consul-esm/pull/129)]
+    * Fix issue with cross signed certs [[GH-84](https://github.com/hashicorp/consul-esm/issues/84)]
+  * ESM doesn't deregister if status and output are same as before [[GH-130](https://github.com/hashicorp/consul-esm/pull/130)]
+  * Add -v and use standard version output [[GH-126](https://github.com/hashicorp/consul-esm/pull/126), [GH-125](https://github.com/hashicorp/consul-esm/issues/125)]
+  * External node checks disappear after re-registration of nodes [[GH-128](https://github.com/hashicorp/consul-esm/pull/128), [GH-119](https://github.com/hashicorp/consul-esm/issues/119)]
+
+
+## v0.6.0 (September 23, 2021)
+
+IMPROVEMENTS:
+
+  * Add official docker image [[GH-108](https://github.com/hashicorp/consul-esm/pull/108), [GH-19](https://github.com/hashicorp/consul-esm/issues/19)]
+  * Add support for Consul Namespaces and controlling which namespaces ESM monitors. [[GH-115](https://github.com/hashicorp/consul-esm/pull/115)]
   * Add support for arm64 builds. [[GH-98](https://github.com/hashicorp/consul-esm/pull/98), [GH-88](https://github.com/hashicorp/consul-esm/issues/88)]
   * Update logging to use hclog. [[GH-97](https://github.com/hashicorp/consul-esm/pull/97)]
   * Add `log_json` configuration option to allow enabling JSON logging. [[GH-105](https://github.com/hashicorp/consul-esm/pull/105), [GH-82](https://github.com/hashicorp/consul-esm/issues/82)]

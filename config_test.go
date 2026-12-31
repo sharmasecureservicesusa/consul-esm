@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -8,12 +11,15 @@ import (
 	"time"
 
 	"github.com/hashicorp/consul/lib"
+	"github.com/hashicorp/go-metrics/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDecodeMergeConfig(t *testing.T) {
 	raw := bytes.NewBufferString(`
 log_level = "INFO"
+enable_debug = true
 enable_syslog = true
 instance_id = "test-instance-id"
 consul_service = "service"
@@ -71,6 +77,7 @@ log_json = true
 
 	expected := &Config{
 		LogLevel:                 "INFO",
+		EnableDebug:              true,
 		InstanceID:               "test-instance-id",
 		Service:                  "service",
 		Tag:                      "asdf",
@@ -117,9 +124,15 @@ log_json = true
 			AllowedPrefixes:                    []string{"good", "better"},
 			BlockedPrefixes:                    []string{"bad", "worse"},
 			MetricsPrefix:                      "test",
-			PrometheusRetentionTime:            5 * time.Hour,
-			StatsdAddr:                         "example.io:8888",
-			StatsiteAddr:                       "5.6.7.8",
+			PrometheusOpts: prometheus.PrometheusOpts{
+				Expiration:         5 * time.Hour,
+				GaugeDefinitions:   []prometheus.GaugeDefinition(nil),
+				SummaryDefinitions: []prometheus.SummaryDefinition(nil),
+				CounterDefinitions: []prometheus.CounterDefinition(nil),
+				Name:               "test",
+			},
+			StatsdAddr:   "example.io:8888",
+			StatsiteAddr: "5.6.7.8",
 		},
 		PassingThreshold:  3,
 		CriticalThreshold: 2,
@@ -255,9 +268,11 @@ func TestConvertTelemetry(t *testing.T) {
 			},
 			false,
 			lib.TelemetryConfig{
-				AllowedPrefixes:         []string{"allow"},
-				BlockedPrefixes:         []string{"deny"},
-				PrometheusRetentionTime: 1 * time.Minute,
+				AllowedPrefixes: []string{"allow"},
+				BlockedPrefixes: []string{"deny"},
+				PrometheusOpts: prometheus.PrometheusOpts{
+					Expiration: 1 * time.Minute,
+				},
 			},
 		},
 		{
@@ -295,6 +310,104 @@ func TestConvertTelemetry(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestPartition(t *testing.T) {
+	cases := []struct {
+		name           string
+		config         string
+		expectedConfig Config
+		expectError    bool
+	}{
+		{
+			"Partition not defined",
+			"",
+			Config{
+				Partition: "",
+			},
+			false,
+		},
+		{
+			"Partition is empty",
+			"partition = \"\"",
+			Config{
+				Partition: "",
+			},
+			false,
+		},
+		{
+			"Partition is default",
+			"partition = \"default\"",
+			Config{
+				Partition: "default",
+			},
+			false,
+		},
+		{
+			"Partition is non-default",
+			"partition = \"admin\"",
+			Config{
+				Partition: "admin",
+			},
+			false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := bytes.NewBufferString(tc.config)
+			humanConfig, err := DecodeConfig(raw)
+			if tc.expectError {
+				assert.Error(t, err)
+				return
+			}
+
+			result := &Config{}
+			MergeConfig(result, humanConfig)
+
+			// comparing partition only string
+			assert.Equal(t, tc.expectedConfig.Partition, result.Partition)
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestStaleReadNodesConfig(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   string
+		expected bool
+	}{
+		{
+			name:     "defaults to false when not set",
+			config:   "",
+			expected: false,
+		},
+		{
+			name:     "can be disabled via config",
+			config:   `stale_read_nodes = false`,
+			expected: false,
+		},
+		{
+			name:     "can be explicitly enabled via config",
+			config:   `stale_read_nodes = true`,
+			expected: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := DefaultConfig()
+			require.NoError(t, err)
+
+			humanConfig, err := DecodeConfig(bytes.NewBufferString(tc.config))
+			require.NoError(t, err)
+
+			MergeConfig(result, humanConfig)
+
+			assert.Equal(t, tc.expected, result.StaleReadNodes)
 		})
 	}
 }

@@ -1,8 +1,11 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"os"
 	"reflect"
@@ -15,7 +18,7 @@ import (
 )
 
 // Change as needed to see log/consul-agent output
-var output = ioutil.Discard
+var output = io.Discard
 var LOGOUT = output
 var STDOUT = output
 var STDERR = output
@@ -34,8 +37,8 @@ func TestMain(m *testing.M) {
 // utility functions used in tests
 
 // New consul test process
-func NewTestServer() (*testutil.TestServer, error) {
-	return testutil.NewTestServerConfig(func(c *testutil.TestServerConfig) {
+func NewTestServer(t *testing.T) (*testutil.TestServer, error) {
+	return testutil.NewTestServerConfigT(t, func(c *testutil.TestServerConfig) {
 		c.Stdout = STDOUT
 		c.Stderr = STDERR
 	})

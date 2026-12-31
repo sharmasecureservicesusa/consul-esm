@@ -1,9 +1,11 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"reflect"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/hashicorp/consul/api"
 	"github.com/hashicorp/consul/command/flags"
 	"github.com/hashicorp/consul/lib"
+	"github.com/hashicorp/go-metrics/prometheus"
 	"github.com/hashicorp/go-uuid"
 	"github.com/hashicorp/hcl"
 	"github.com/hashicorp/hcl/hcl/ast"
@@ -21,23 +24,35 @@ import (
 const (
 	PingTypeUDP    = "udp"
 	PingTypeSocket = "socket"
+
+	// TODO: Evaluate the defaultBatchFlushInterval based on the feedback/observations
+	// defaultBatchFlushInterval is the default interval for flushing batched updates.
+	defaultBatchFlushInterval = 500 * time.Millisecond
 )
 
 type Config struct {
-	LogLevel       string
-	EnableSyslog   bool
-	SyslogFacility string
-	LogJSON        bool
+	LogLevel          string
+	EnableDebug       bool
+	EnableSyslog      bool
+	EnableAgentless   bool
+	SyslogFacility    string
+	LogJSON           bool
+	LogFile           string
+	LogRotateBytes    int
+	LogRotateMaxFiles int
+	LogRotateDuration time.Duration
 
-	Service string
-	Tag     string
-	KVPath  string
+	Partition string
+	Service   string
+	Tag       string
+	KVPath    string
 
 	InstanceID                string
 	NodeMeta                  map[string]string
 	Interval                  time.Duration
 	DeregisterAfter           time.Duration
 	CheckUpdateInterval       time.Duration
+	BatchFlushInterval        time.Duration
 	CoordinateUpdateInterval  time.Duration
 	NodeHealthRefreshInterval time.Duration
 	NodeReconnectTimeout      time.Duration
@@ -61,6 +76,7 @@ type Config struct {
 	PingType string
 
 	DisableCoordinateUpdates bool
+	StaleReadNodes           bool
 
 	Telemetry lib.TelemetryConfig
 
@@ -80,6 +96,11 @@ func (c *Config) ClientConfig() *api.Config {
 	if c.Datacenter != "" {
 		conf.Datacenter = c.Datacenter
 	}
+
+	if c.Partition != "" {
+		conf.Partition = c.Partition
+	}
+
 	if c.CAFile != "" {
 		conf.TLSConfig.CAFile = c.CAFile
 	}
@@ -118,11 +139,20 @@ func DefaultConfig() (*Config, error) {
 		Interval:                  10 * time.Second,
 		DeregisterAfter:           72 * time.Hour,
 		CheckUpdateInterval:       5 * time.Minute,
+		BatchFlushInterval:        defaultBatchFlushInterval,
 		CoordinateUpdateInterval:  10 * time.Second,
 		NodeHealthRefreshInterval: 1 * time.Hour,
 		NodeReconnectTimeout:      72 * time.Hour,
 		PingType:                  PingTypeUDP,
 		DisableCoordinateUpdates:  false,
+		StaleReadNodes:            false,
+		Partition:                 "",
+		LogFile:                   "",
+		LogRotateBytes:            0,
+		LogRotateMaxFiles:         0,
+		LogRotateDuration:         0,
+
+		EnableAgentless: false,
 	}, nil
 }
 
@@ -154,19 +184,27 @@ type Telemetry struct {
 
 // HumanConfig contains configuration that the practitioner can set
 type HumanConfig struct {
-	LogLevel       flags.StringValue `mapstructure:"log_level"`
-	EnableSyslog   flags.BoolValue   `mapstructure:"enable_syslog"`
-	SyslogFacility flags.StringValue `mapstructure:"syslog_facility"`
-	LogJSON        flags.BoolValue   `mapstructure:"log_json"`
+	LogLevel          flags.StringValue   `mapstructure:"log_level"`
+	EnableDebug       flags.BoolValue     `mapstructure:"enable_debug"`
+	EnableSyslog      flags.BoolValue     `mapstructure:"enable_syslog"`
+	EnableAgentless   flags.BoolValue     `mapstructure:"enable_agentless"`
+	SyslogFacility    flags.StringValue   `mapstructure:"syslog_facility"`
+	LogJSON           flags.BoolValue     `mapstructure:"log_json"`
+	LogFile           flags.StringValue   `mapstructure:"log_file"`
+	LogRotateBytes    intValue            `mapstructure:"log_rotate_bytes"`
+	LogRotateMaxFiles intValue            `mapstructure:"log_rotate_max_files"`
+	LogRotateDuration flags.DurationValue `mapstructure:"log_rotate_duration"`
 
 	InstanceID flags.StringValue   `mapstructure:"instance_id"`
 	Service    flags.StringValue   `mapstructure:"consul_service"`
 	Tag        flags.StringValue   `mapstructure:"consul_service_tag"`
 	KVPath     flags.StringValue   `mapstructure:"consul_kv_path"`
 	NodeMeta   []map[string]string `mapstructure:"external_node_meta"`
+	Partition  flags.StringValue   `mapstructure:"partition"`
 
 	NodeReconnectTimeout flags.DurationValue `mapstructure:"node_reconnect_timeout"`
 	NodeProbeInterval    flags.DurationValue `mapstructure:"node_probe_interval"`
+	BatchFlushInterval   flags.DurationValue `mapstructure:"batch_flush_interval"`
 
 	HTTPAddr      flags.StringValue `mapstructure:"http_addr"`
 	Token         flags.StringValue `mapstructure:"token"`
@@ -187,6 +225,7 @@ type HumanConfig struct {
 	PingType flags.StringValue `mapstructure:"ping_type"`
 
 	DisableCoordinateUpdates flags.BoolValue `mapstructure:"disable_coordinate_updates"`
+	StaleReadNodes           flags.BoolValue `mapstructure:"stale_read_nodes"`
 
 	Telemetry []Telemetry `mapstructure:"telemetry"`
 
@@ -239,7 +278,7 @@ var configDecodeHook = mapstructure.ComposeDecodeHookFunc(
 // configuration struct
 func DecodeConfig(r io.Reader) (*HumanConfig, error) {
 	// Parse the file (could be HCL or JSON)
-	bytes, err := ioutil.ReadAll(r)
+	bytes, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
@@ -437,13 +476,16 @@ func convertTelemetry(telemetry Telemetry) (lib.TelemetryConfig, error) {
 		DisableHostname:                    boolVal(telemetry.DisableHostname),
 		DogstatsdAddr:                      stringVal(telemetry.DogstatsdAddr),
 		DogstatsdTags:                      telemetry.DogstatsdTags,
-		PrometheusRetentionTime:            prometheusRetentionTime,
 		FilterDefault:                      boolVal(telemetry.FilterDefault),
 		AllowedPrefixes:                    telemetryAllowedPrefixes,
 		BlockedPrefixes:                    telemetryBlockedPrefixes,
 		MetricsPrefix:                      stringVal(telemetry.MetricsPrefix),
 		StatsdAddr:                         stringVal(telemetry.StatsdAddr),
 		StatsiteAddr:                       stringVal(telemetry.StatsiteAddr),
+		PrometheusOpts: prometheus.PrometheusOpts{
+			Expiration: prometheusRetentionTime,
+			Name:       stringVal(telemetry.MetricsPrefix),
+		},
 	}, nil
 }
 
@@ -452,9 +494,11 @@ func convertTelemetry(telemetry Telemetry) (lib.TelemetryConfig, error) {
 func MergeConfig(dst *Config, src *HumanConfig) error {
 	src.LogLevel.Merge(&dst.LogLevel)
 	src.LogJSON.Merge(&dst.LogJSON)
+	src.EnableDebug.Merge(&dst.EnableDebug)
 	src.EnableSyslog.Merge(&dst.EnableSyslog)
 	src.InstanceID.Merge(&dst.InstanceID)
 	src.Service.Merge(&dst.Service)
+	src.Partition.Merge(&dst.Partition)
 	src.Tag.Merge(&dst.Tag)
 	src.KVPath.Merge(&dst.KVPath)
 	if len(src.NodeMeta) == 1 {
@@ -462,6 +506,7 @@ func MergeConfig(dst *Config, src *HumanConfig) error {
 	}
 	src.NodeReconnectTimeout.Merge(&dst.NodeReconnectTimeout)
 	src.NodeProbeInterval.Merge(&dst.CoordinateUpdateInterval)
+	src.BatchFlushInterval.Merge(&dst.BatchFlushInterval)
 	src.HTTPAddr.Merge(&dst.HTTPAddr)
 	src.Token.Merge(&dst.Token)
 	src.Datacenter.Merge(&dst.Datacenter)
@@ -477,6 +522,7 @@ func MergeConfig(dst *Config, src *HumanConfig) error {
 	src.ClientAddress.Merge(&dst.ClientAddress)
 	src.PingType.Merge(&dst.PingType)
 	src.DisableCoordinateUpdates.Merge(&dst.DisableCoordinateUpdates)
+	src.StaleReadNodes.Merge(&dst.StaleReadNodes)
 	if len(src.Telemetry) == 1 {
 		t, err := convertTelemetry(src.Telemetry[0])
 		if err != nil {
@@ -487,5 +533,12 @@ func MergeConfig(dst *Config, src *HumanConfig) error {
 
 	src.PassingThreshold.Merge(&dst.PassingThreshold)
 	src.CriticalThreshold.Merge(&dst.CriticalThreshold)
+
+	src.LogFile.Merge(&dst.LogFile)
+	src.LogRotateBytes.Merge(&dst.LogRotateBytes)
+	src.LogRotateMaxFiles.Merge(&dst.LogRotateMaxFiles)
+	src.LogRotateDuration.Merge(&dst.LogRotateDuration)
+
+	src.EnableAgentless.Merge(&dst.EnableAgentless)
 	return nil
 }

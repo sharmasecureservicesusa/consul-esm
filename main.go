@@ -1,17 +1,20 @@
+// Copyright IBM Corp. 2017, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
 	"flag"
 	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
-
 	"github.com/hashicorp/consul-esm/version"
-	"github.com/hashicorp/consul/command/flags"
-	"github.com/hashicorp/consul/logger"
+	"github.com/hashicorp/consul/logging"
 	"github.com/hashicorp/go-hclog"
 	"github.com/mitchellh/cli"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 )
 
 const (
@@ -22,7 +25,7 @@ const (
 
 func main() {
 	// Handle parsing the CLI flags.
-	var configFiles flags.AppendSliceValue
+	var configFiles AppendSliceValue
 	var isVersion bool
 
 	f := flag.NewFlagSet("", flag.ContinueOnError)
@@ -30,10 +33,13 @@ func main() {
 		"format. Can be specified multiple times.")
 	f.Var(&configFiles, "config-dir", "A directory to look for .hcl or .json config files in. "+
 		"Can be specified multiple times.")
+	f.BoolVar(&isVersion, "v", false, "")
 	f.BoolVar(&isVersion, "version", false, "Print the version of this daemon.")
 
 	f.Usage = func() {
-		fmt.Print(flags.Usage(usage, f))
+		f.SetOutput(os.Stdout)
+		fmt.Print(usage, "\n")
+		f.PrintDefaults()
 	}
 
 	err := f.Parse(os.Args[1:])
@@ -46,8 +52,6 @@ func main() {
 
 	if isVersion {
 		fmt.Printf("%s\n", version.GetHumanVersion())
-		fmt.Printf("Compatible with Consul versions %s\n",
-			version.GetConsulVersionConstraint())
 		os.Exit(ExitCodeOK)
 	}
 
@@ -59,26 +63,21 @@ func main() {
 	}
 
 	// Set up logging.
-	logConfig := &logger.Config{
-		LogLevel:       config.LogLevel,
-		EnableSyslog:   config.EnableSyslog,
-		SyslogFacility: config.SyslogFacility,
+	logConfig := logging.Config{
+		Name:              "consul-esm",
+		LogLevel:          config.LogLevel,
+		EnableSyslog:      config.EnableSyslog,
+		SyslogFacility:    config.SyslogFacility,
+		LogJSON:           config.LogJSON,
+		LogFilePath:       config.LogFile,
+		LogRotateBytes:    config.LogRotateBytes,
+		LogRotateMaxFiles: config.LogRotateMaxFiles,
+		LogRotateDuration: config.LogRotateDuration,
 	}
-	ui := &cli.BasicUi{Writer: os.Stdout, ErrorWriter: os.Stderr}
-	_, gatedWriter, _, logOutput, ok := logger.Setup(logConfig, ui)
-	if !ok {
+	logger, err := logging.Setup(logConfig, os.Stdout)
+	if err != nil {
 		os.Exit(ExitCodeError)
 	}
-	logger := hclog.New(&hclog.LoggerOptions{
-		Name:            "consul-esm",
-		Level:           hclog.LevelFromString(config.LogLevel),
-		Output:          logOutput,
-		IncludeLocation: true,
-		JSONFormat:      config.LogJSON,
-	})
-
-	gatedWriter.Flush()
-
 	agent, err := NewAgent(config, logger)
 	if err != nil {
 		panic(err)
@@ -98,12 +97,17 @@ func main() {
 	signal.Notify(signalCh)
 	go handleSignals(agent.logger, signalCh, agent)
 
+	ui := cli.BasicUi{Writer: os.Stdout, ErrorWriter: os.Stderr}
+	if config.LogJSON {
+		ui.Writer = io.Discard
+	}
 	ui.Output("Consul ESM running!")
 	if config.Datacenter == "" {
 		ui.Info(fmt.Sprintf("            Datacenter: (default)"))
 	} else {
 		ui.Info(fmt.Sprintf("            Datacenter: %q", config.Datacenter))
 	}
+	ui.Info(fmt.Sprintf("             Partition: %q", config.Partition))
 	ui.Info(fmt.Sprintf("               Service: %q", config.Service))
 	ui.Info(fmt.Sprintf("           Service Tag: %q", config.Tag))
 	ui.Info(fmt.Sprintf("            Service ID: %q", agent.serviceID()))
@@ -140,3 +144,20 @@ Usage: consul-esm [options]
 
   A config file is optional, and can be either HCL or JSON format.
 `
+
+// AppendSliceValue implements the flag.Value interface and allows multiple
+// calls to the same variable to append a list.
+type AppendSliceValue []string
+
+func (s *AppendSliceValue) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *AppendSliceValue) Set(value string) error {
+	if *s == nil {
+		*s = make([]string, 0, 1)
+	}
+
+	*s = append(*s, value)
+	return nil
+}
